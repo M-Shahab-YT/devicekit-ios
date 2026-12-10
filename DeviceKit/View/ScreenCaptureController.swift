@@ -6,12 +6,10 @@ import UIKit
 #if canImport(ScreenCaptureKit)
 import ScreenCaptureKit
 
-/// Native, full-resolution capture for iOS 27+.
+/// Aspect-preserving 1080p-class capture for iOS 27+.
 ///
-/// ReplayKit's broadcast pipeline caps the long side at 1920 px, so a
-/// 2796x1290 iPhone records at 886x1918. ScreenCaptureKit runs inside this
-/// app instead of a 50 MB-capped extension, so it can deliver the display at
-/// its native resolution.
+/// ScreenCaptureKit runs inside this app rather than the broadcast extension.
+/// Request a 1080-pixel short side and retain the screen's aspect ratio.
 ///
 /// Encoded video/audio still goes through the same `ScreenStreamer` ring
 /// buffers and TCP servers the broadcast extension uses, so the desktop app
@@ -25,33 +23,12 @@ import ScreenCaptureKit
 final class ScreenCaptureController: NSObject, ObservableObject {
     static let shared = ScreenCaptureController()
 
-    /// 80 Mbps VBR for 2796x1290 @ 30 fps (~0.75 bits/pixel). The QP cap is
-    /// what actually buys sharpness; this ceiling just has to be high enough
-    /// not to starve it on busy scenes.
-    private static func bitRate(fps: Int) -> Int { fps >= 60 ? 110_000_000 : 60_000_000 }
-
+    private let fps = 60
+    private static let bitRate = 110_000_000
 
     @Published private(set) var isRunning = false
     @Published private(set) var status = "Idle"
     @Published private(set) var lastError: String?
-
-    /// 30 or 60 fps. ScreenCaptureKit has no frame-interval API on iOS, so the
-    /// stream runs at display rate and the sink paces/drops to this value.
-    @Published var fps: Int = UserDefaults.standard.object(forKey: "sckFps") as? Int ?? 30 {
-        didSet {
-            UserDefaults.standard.set(fps, forKey: "sckFps")
-            sink?.fps = fps
-        }
-    }
-
-    /// Persisted: ScreenCaptureKit's landscape orientation depends on how the
-    /// phone is held, so the user can flip the image 180 degrees.
-    @Published var flip180: Bool = UserDefaults.standard.object(forKey: "sckFlip180v2") as? Bool ?? false {
-        didSet {
-            UserDefaults.standard.set(flip180, forKey: "sckFlip180v2")
-            sink?.flip180 = flip180
-        }
-    }
 
     private var stream: SCStream?
     private var streamer: ScreenStreamer?
@@ -79,7 +56,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
         if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
             orientation = "\(scene.interfaceOrientation.rawValue)"
         }
-        diag("start requested orientation=\(orientation) flip=\(flip180)")
+        diag("start requested orientation=\(orientation) preset=1080p60")
 
         let picker = SCContentSharingPicker.shared
         var pickerConfiguration = SCContentSharingPickerConfiguration()
@@ -114,7 +91,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
                 scaleFactor: 1.0,
                 qualityFactor: 1.0,
                 expectedFrameRate: self.fps,
-                averageBitRate: Self.bitRate(fps: self.fps),
+                averageBitRate: Self.bitRate,
                 isRealTime: true,
                 audioPort: 12006,
                 audioBitRate: 128_000
@@ -123,7 +100,6 @@ final class ScreenCaptureController: NSObject, ObservableObject {
             let sink = ScreenCaptureFrameSink(
                 streamer: streamer,
                 context: CIContext(options: [.cacheIntermediates: false]),
-                flip180: self.flip180,
                 fps: self.fps
             )
 
@@ -139,7 +115,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
             self.recoveryAttempts = 0
             isRunning = true
             status = "Capturing \(size.width)x\(size.height) @ \(fps) fps"
-            diag("started \(size.width)x\(size.height) @\(fps)fps \(Self.bitRate(fps: fps))bps flip=\(flip180)")
+            diag("started \(size.width)x\(size.height) target=\(fps)fps \(Self.bitRate)bps")
             startWatchdog()
         } catch {
             teardown()
@@ -223,11 +199,13 @@ final class ScreenCaptureController: NSObject, ObservableObject {
 
     // MARK: - Configuration
 
-    /// Native panel size in pixels, oriented the way the device is held.
+    /// Scale the short side to 1080, preserving aspect ratio within even-pixel rounding.
     private static func outputSize() -> (width: Int, height: Int) {
         let native = UIScreen.main.nativeBounds.size
-        let longSide = Int(max(native.width, native.height))
-        let shortSide = Int(min(native.width, native.height))
+        let nativeLong = Double(max(native.width, native.height))
+        let nativeShort = Double(min(native.width, native.height))
+        let shortSide = 1080
+        let longSide = Int((Double(shortSide) * nativeLong / nativeShort / 2.0).rounded()) * 2
 
         let landscape: Bool
         if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
@@ -243,8 +221,8 @@ final class ScreenCaptureController: NSObject, ObservableObject {
 
         // iOS exposes only width/height + audio on SCStreamConfiguration.
         // Frame interval and pixel format cannot be configured here (they are
-        // macOS-only), so the stream delivers at display rate and the sink
-        // paces to 30 fps itself.
+        // macOS-only). The sink limits delivery to the 60 fps target; actual
+        // capture rate remains dependent on the system and workload.
         let configuration = SCStreamConfiguration()
         configuration.width = size.width
         configuration.height = size.height
@@ -325,36 +303,20 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     private var skipped = 0
     private var encodedFrames = 0
 
-    /// ScreenCaptureKit hands back the display in a fixed orientation. Holding
-    /// the phone the other way yields a 180-degree rotated image, so the user
-    /// can flip it here (persisted) instead of re-encoding on the PC.
-    var flip180: Bool {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _flip180 }
-        set { stateLock.lock(); _flip180 = newValue; stateLock.unlock() }
-    }
-    private var _flip180: Bool
-
-    /// Target 30 fps, but never let the gate starve the pipeline.
+    /// Target 60 fps, but never let the gate starve the pipeline.
 
     private let forcedFrameInterval: CFTimeInterval = 0.25
     private let maxConsecutiveSkips = 240
 
     private var didLogFirstFrame = false
 
-    init(streamer: ScreenStreamer, context: CIContext, flip180: Bool, fps: Int) {
+    init(streamer: ScreenStreamer, context: CIContext, fps: Int) {
         self.streamer = streamer
         self.context = context
-        self._flip180 = flip180
-        self._fps = fps
         self.minimumInterval = 1.0 / (Double(fps) + 1.0)
     }
 
-    var fps: Int {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _fps }
-        set { stateLock.lock(); _fps = newValue; minimumInterval = 1.0 / (Double(newValue) + 1.0); stateLock.unlock() }
-    }
-    private var _fps: Int
-    private var minimumInterval: CFTimeInterval
+    private let minimumInterval: CFTimeInterval
 
     var secondsSinceLastFrame: CFTimeInterval {
         stateLock.lock()
@@ -428,7 +390,7 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         streamer.encode(
             sampleBuffer: sampleBuffer,
             context: context,
-            orientation: flip180 ? .down : .up
+            orientation: .up
         )
     }
 }
