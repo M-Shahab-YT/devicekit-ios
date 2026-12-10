@@ -1,0 +1,72 @@
+workflows:
+  recorder-1080p60-unsigned:
+    name: Recorder 1080p60 - unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: "27.2"
+      vars:
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    scripts:
+      - name: Verify SDK and fetch codec sources
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          test -d "$SDK/System/Library/Frameworks/ScreenCaptureKit.framework"
+          git submodule update --init --recursive
+      - name: Check capture preset
+        script: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Build unsigned iPhone app
+        script: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild build-for-testing \
+            -project devicekit-ios.xcodeproj \
+            -scheme devicekit-ios \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/xcodebuild.log | xcbeautify
+      - name: Package host app only for Sideloadly
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import plistlib
+          from pathlib import Path
+          import shutil
+          import zipfile
+
+          app = Path("build/Build/Products/Release-iphoneos/devicekit-ios.app")
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          assert (app / info["CFBundleExecutable"]).is_file(), "Missing app executable"
+          assert info["CFBundleShortVersionString"] == "2.7", info
+          assert str(info["CFBundleVersion"]) == "27", info
+          out = Path("build/export")
+          payload = out / "Payload"
+          payload.mkdir(parents=True, exist_ok=True)
+          shutil.copytree(app, payload / app.name)
+          ipa = out / "devicekit-av27-1080p60-unsigned.ipa"
+          with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as archive:
+              for file in sorted(payload.rglob("*")):
+                  if file.is_file():
+                      archive.write(file, file.relative_to(out).as_posix())
+          metadata = {
+              "version": info["CFBundleShortVersionString"],
+              "build": info["CFBundleVersion"],
+              "sha256": hashlib.sha256(ipa.read_bytes()).hexdigest(),
+              "bytes": ipa.stat().st_size,
+          }
+          (out / "build-info.json").write_text(json.dumps(metadata, indent=2))
+          print(json.dumps(metadata, indent=2))
+          PY
+    artifacts:
+      - build/export/*.ipa
+      - build/export/build-info.json
+      - build/xcodebuild.log
