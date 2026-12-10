@@ -3,6 +3,28 @@ import CoreMedia
 import Foundation
 import UIKit
 
+/// Phase-locked to capture PTS, independent of callback scheduling jitter.
+struct CaptureFramePacer {
+    private var nextPTS: Double?
+    private var lastPTS: Double?
+    private let interval = 1.0 / 60.0
+
+    mutating func shouldEncode(_ pts: Double) -> Bool {
+        guard pts.isFinite else { return false }
+        if nextPTS == nil || (lastPTS != nil && pts < lastPTS!) {
+            lastPTS = pts
+            nextPTS = pts + interval
+            return true
+        }
+        if pts == lastPTS { return false }
+        lastPTS = pts
+        guard pts + 0.0005 >= nextPTS! else { return false }
+        let steps = max(1.0, ((pts + 0.0005 - nextPTS!) / interval).rounded(.down) + 1.0)
+        nextPTS! += steps * interval
+        return true
+    }
+}
+
 #if canImport(ScreenCaptureKit)
 import ScreenCaptureKit
 
@@ -99,8 +121,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
 
             let sink = ScreenCaptureFrameSink(
                 streamer: streamer,
-                context: CIContext(options: [.cacheIntermediates: false]),
-                fps: self.fps
+                context: CIContext(options: [.cacheIntermediates: false])
             )
 
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
@@ -114,7 +135,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
             self.savedFilter = filter
             self.recoveryAttempts = 0
             isRunning = true
-            status = "Capturing \(size.width)x\(size.height) @ \(fps) fps"
+            status = "Capturing 1080p - automatic orientation - target \(fps) fps"
             diag("started \(size.width)x\(size.height) target=\(fps)fps \(Self.bitRate)bps")
             startWatchdog()
         } catch {
@@ -135,9 +156,10 @@ final class ScreenCaptureController: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard let self, self.isRunning, let sink = self.sink else { continue }
 
-                let frames = sink.encodedCount
                 let bytes = self.streamer?.videoBytesWritten ?? 0
-                diag("hb frames=\(frames) ring=\(bytes) silence=\(Int(sink.secondsSinceLastFrame)) tries=\(self.recoveryAttempts)")
+                let counts = sink.frameCounts
+                let encoded = self.streamer?.encodedFrameCount ?? 0
+                diag("hb received=\(counts.received) submitted=\(counts.submitted) encoded=\(encoded) ring=\(bytes) silence=\(Int(sink.secondsSinceLastFrame)) tries=\(self.recoveryAttempts)")
 
                 let silence = sink.secondsSinceLastFrame
                 if silence < 2 {
@@ -199,7 +221,8 @@ final class ScreenCaptureController: NSObject, ObservableObject {
 
     // MARK: - Configuration
 
-    /// Scale the short side to 1080, preserving aspect ratio within even-pixel rounding.
+    /// Request the native portrait raster; orient pixels using each frame's metadata.
+    /// Requesting a landscape canvas here pillarboxed the portrait raster on-device.
     private static func outputSize() -> (width: Int, height: Int) {
         let native = UIScreen.main.nativeBounds.size
         let nativeLong = Double(max(native.width, native.height))
@@ -207,13 +230,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
         let shortSide = 1080
         let longSide = Int((Double(shortSide) * nativeLong / nativeShort / 2.0).rounded()) * 2
 
-        let landscape: Bool
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            landscape = scene.interfaceOrientation.isLandscape
-        } else {
-            landscape = UIScreen.main.bounds.width > UIScreen.main.bounds.height
-        }
-        return landscape ? (longSide, shortSide) : (shortSide, longSide)
+        return (shortSide, longSide)
     }
 
     private func makeConfiguration() -> SCStreamConfiguration {
@@ -298,25 +315,18 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     private let context: CIContext
 
     private let stateLock = NSLock()
-    private var lastEncodeTime: CFTimeInterval = 0
     private var lastFrameAt: CFTimeInterval = CACurrentMediaTime()
-    private var skipped = 0
-    private var encodedFrames = 0
-
-    /// Target 60 fps, but never let the gate starve the pipeline.
-
-    private let forcedFrameInterval: CFTimeInterval = 0.25
-    private let maxConsecutiveSkips = 240
+    private var pacer = CaptureFramePacer()
+    private var receivedFrames = 0
+    private var submittedFrames = 0
+    private var lastOrientation: CGImagePropertyOrientation?
 
     private var didLogFirstFrame = false
 
-    init(streamer: ScreenStreamer, context: CIContext, fps: Int) {
+    init(streamer: ScreenStreamer, context: CIContext) {
         self.streamer = streamer
         self.context = context
-        self.minimumInterval = 1.0 / (Double(fps) + 1.0)
     }
-
-    private let minimumInterval: CFTimeInterval
 
     var secondsSinceLastFrame: CFTimeInterval {
         stateLock.lock()
@@ -324,10 +334,10 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         return CACurrentMediaTime() - lastFrameAt
     }
 
-    var encodedCount: Int {
+    var frameCounts: (received: Int, submitted: Int) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return encodedFrames
+        return (receivedFrames, submittedFrames)
     }
 
     nonisolated func stream(
@@ -348,40 +358,41 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     }
 
     private func encodeScreen(_ sampleBuffer: CMSampleBuffer) {
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]]
         // Skip frames the system marks idle/incomplete (occluded, resize).
         if
-            let attachments = CMSampleBufferGetSampleAttachmentsArray(
-                sampleBuffer, createIfNecessary: false
-            ) as? [[SCStreamFrameInfo: Any]],
-            let rawStatus = attachments.first?[.status] as? Int,
+            let rawStatus = attachments?.first?[.status] as? Int,
             let frameStatus = SCFrameStatus(rawValue: rawStatus),
             frameStatus != .complete
         {
             return
         }
 
-        // Pace on a monotonic host clock, never on the buffer timestamp:
-        // ScreenCaptureKit can repeat or rewind presentation times (idle
-        // resend, stream restart), and a PTS-based gate then skips every
-        // subsequent frame forever — the pipeline goes silent after the
-        // first burst. Wall-clock pacing plus a forced frame keeps it alive.
-        let now = CACurrentMediaTime()
-
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid, pts.isNumeric else { return }
         stateLock.lock()
-        lastFrameAt = now
-        let elapsed = now - lastEncodeTime
-        let tooSoon = elapsed < minimumInterval
-        skipped = tooSoon ? skipped + 1 : 0
-        let mustForce = skipped >= maxConsecutiveSkips || elapsed >= forcedFrameInterval
-        guard !tooSoon || mustForce else {
+        lastFrameAt = CACurrentMediaTime()
+        receivedFrames += 1
+        guard pacer.shouldEncode(CMTimeGetSeconds(pts)) else {
             stateLock.unlock()
             return
         }
-        lastEncodeTime = now
-        skipped = 0
-        encodedFrames += 1
-        stateLock.unlock()
 
+        // iOS 27 supplies EXIF/CGImagePropertyOrientation on each frame.
+        // Preserve the last known value if one frame omits it; don't guess from
+        // the recorder app's UI orientation while a different app is foreground.
+        let rawOrientation = (attachments?.first?[.videoOrientation] as? NSNumber)?.uint32Value
+        let reported = rawOrientation.flatMap { CGImagePropertyOrientation(rawValue: $0) }
+        let orientation = reported ?? lastOrientation ?? .up
+        let changedOrientation = orientation != lastOrientation
+        lastOrientation = orientation
+        submittedFrames += 1
+        stateLock.unlock()
+        if changedOrientation {
+            diag("capture orientation=\(orientation.rawValue) metadata=\(rawOrientation != nil)")
+        }
         if !didLogFirstFrame, let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             didLogFirstFrame = true
             diag("first frame \(CVPixelBufferGetWidth(imageBuffer))x\(CVPixelBufferGetHeight(imageBuffer))")
@@ -390,7 +401,8 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         streamer.encode(
             sampleBuffer: sampleBuffer,
             context: context,
-            orientation: .up
+            orientation: orientation,
+            useReportedOrientation: true
         )
     }
 }

@@ -27,6 +27,8 @@ final class ScreenStreamer {
 
     private var isPaused = false
     private var isStopped = false
+    private let countLock = NSLock()
+    private var completedVideoFrames = 0
 
     // Encoder is configured lazily from the first real video frame so we use the
     // frame's native dimensions (landscape when gaming) instead of a fixed rect.
@@ -57,6 +59,9 @@ final class ScreenStreamer {
     func start(_ config: StreamerConfig) throws {
         isPaused = false
         isStopped = false
+        countLock.lock()
+        completedVideoFrames = 0
+        countLock.unlock()
 
         // New broadcast session: restart the on-disk rings at offset 0.
         videoRing.reset()
@@ -74,6 +79,9 @@ final class ScreenStreamer {
         videoServer = vServer
         h264Encoder.naluHandling = { [weak self] data in
             guard let self else { return }
+            self.countLock.lock()
+            self.completedVideoFrames += 1
+            self.countLock.unlock()
             // A keyframe NALU begins with SPS (NAL type 7). The header byte is
             // 0x67 or 0x27 depending on nal_ref_idc, so test the type bits —
             // matching 0x67 literally never fired and viewers started at 0.
@@ -120,10 +128,11 @@ final class ScreenStreamer {
     func encode(
         sampleBuffer: CMSampleBuffer,
         context: CIContext,
-        orientation: CGImagePropertyOrientation
+        orientation: CGImagePropertyOrientation,
+        useReportedOrientation: Bool = false
     ) {
         guard !isPaused, !isStopped else { return }
-        let effective = effectiveOrientation(for: sampleBuffer, reported: orientation)
+        let effective = useReportedOrientation ? orientation : effectiveOrientation(for: sampleBuffer, reported: orientation)
         ensureConfigured(for: sampleBuffer, orientation: effective)
         h264Encoder.encode(
             sampleBuffer: sampleBuffer,
@@ -272,6 +281,12 @@ final class ScreenStreamer {
 
     /// Total bytes appended to the video ring (diagnostics).
     var videoBytesWritten: UInt64 { videoRing.totalWritten }
+
+    var encodedFrameCount: Int {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return completedVideoFrames
+    }
 
     private func lengthPrefixed(_ data: Data) -> Data {
         var length = UInt32(data.count).bigEndian

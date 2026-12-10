@@ -1,5 +1,8 @@
 """Source-contract checks; device timing and scaling still require hardware tests."""
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,11 +21,27 @@ class CapturePresetTests(unittest.TestCase):
         self.assertIn("let shortSide = 1080", source)
         self.assertIn("nativeLong / nativeShort", source)
         self.assertIn("/ 2.0).rounded()) * 2", source)
+        self.assertIn("return (shortSide, longSide)", source)
+        self.assertNotIn("scene.interfaceOrientation.isLandscape", source)
 
     def test_flip_processing_removed(self):
         source = CONTROLLER.read_text(encoding="utf-8")
         self.assertNotIn("flip180", source)
-        self.assertIn("orientation: .up", source)
+        self.assertIn(".videoOrientation", source)
+        self.assertIn("orientation: orientation", source)
+        self.assertIn("useReportedOrientation: true", source)
+
+    def test_capture_clock_not_callback_arrival_controls_pacing(self):
+        source = CONTROLLER.read_text(encoding="utf-8")
+        self.assertIn("CMSampleBufferGetPresentationTimeStamp(sampleBuffer)", source)
+        self.assertIn("pacer.shouldEncode", source)
+        self.assertNotIn("lastEncodeTime", source)
+        self.assertNotIn("forcedFrameInterval", source)
+
+    def test_diagnostics_distinguish_input_submission_and_output(self):
+        source = CONTROLLER.read_text(encoding="utf-8")
+        for field in ("received=", "submitted=", "encoded="):
+            self.assertIn(field, source)
 
     def test_simple_capture_ui(self):
         source = VIEW.read_text(encoding="utf-8")
@@ -30,6 +49,29 @@ class CapturePresetTests(unittest.TestCase):
         self.assertNotIn("Picker(", source)
         self.assertIn("1080p", source)
         self.assertIn("60 fps", source)
+
+    @unittest.skipUnless(shutil.which("swift"), "Swift execution requires the macOS CI toolchain")
+    def test_real_swift_pacer_handles_60_120_duplicates_and_resets(self):
+        source = CONTROLLER.read_text(encoding="utf-8")
+        start = source.index("struct CaptureFramePacer {")
+        end = source.index("\n#if canImport(ScreenCaptureKit)", start)
+        code = source[start:end] + """
+        var sixty = CaptureFramePacer()
+        assert((0..<600).filter { sixty.shouldEncode(Double($0) / 60.0) }.count == 600)
+        var fast = CaptureFramePacer()
+        assert((0..<120).filter { fast.shouldEncode(Double($0) / 120.0) }.count == 60)
+        var reset = CaptureFramePacer()
+        assert(reset.shouldEncode(20.0))
+        assert(!reset.shouldEncode(20.0))
+        assert(reset.shouldEncode(0.0))
+        assert(reset.shouldEncode(1.0 / 60.0))
+        assert(!reset.shouldEncode(Double.nan))
+        print("Swift pacer checks passed")
+        """
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pacer.swift"
+            p.write_text(code, encoding="utf-8")
+            subprocess.run(["swift", str(p)], check=True, timeout=90)
 
 
 if __name__ == "__main__":
