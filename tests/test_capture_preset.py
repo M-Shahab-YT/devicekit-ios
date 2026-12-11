@@ -24,6 +24,12 @@ class CapturePresetTests(unittest.TestCase):
         self.assertIn("return (shortSide, longSide)", source)
         self.assertNotIn("scene.interfaceOrientation.isLandscape", source)
 
+    def test_encoder_downscales_native_to_1080_short_side(self):
+        source = CONTROLLER.read_text(encoding="utf-8")
+        self.assertIn("scaleFactor: Self.scaleFactor", source)
+        self.assertIn("Float(1080.0 / nativeShort)", source)
+        self.assertNotIn("scaleFactor: 1.0", source)
+
     def test_flip_processing_removed(self):
         source = CONTROLLER.read_text(encoding="utf-8")
         self.assertNotIn("flip180", source)

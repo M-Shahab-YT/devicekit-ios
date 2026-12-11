@@ -110,7 +110,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
             try streamer.start(StreamerConfig(
                 port: 12005,
                 rect: CGRect.zero,
-                scaleFactor: 1.0,
+                scaleFactor: Self.scaleFactor,
                 qualityFactor: 1.0,
                 expectedFrameRate: self.fps,
                 averageBitRate: Self.bitRate,
@@ -231,6 +231,15 @@ final class ScreenCaptureController: NSObject, ObservableObject {
         let longSide = Int((Double(shortSide) * nativeLong / nativeShort / 2.0).rounded()) * 2
 
         return (shortSide, longSide)
+    }
+
+    /// Scale native pixels so the encoded short side is 1080. iOS delivers
+    /// frames at native resolution regardless of SCStreamConfiguration
+    /// width/height, so the downscale must happen at the encoder.
+    private static var scaleFactor: Float {
+        let native = UIScreen.main.nativeBounds.size
+        let nativeShort = Double(min(native.width, native.height))
+        return Float(1080.0 / nativeShort)
     }
 
     private func makeConfiguration() -> SCStreamConfiguration {
