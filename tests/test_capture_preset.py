@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = ROOT / "DeviceKit/View/ScreenCaptureController.swift"
 VIEW = ROOT / "DeviceKit/View/NativeCaptureSection.swift"
+ROTATOR = ROOT / "h264-codec/Sources/h264-codec/CVImageBuffer+Extension.swift"
 
 
 class CapturePresetTests(unittest.TestCase):
@@ -63,6 +64,21 @@ class CapturePresetTests(unittest.TestCase):
         self.assertNotIn("Picker(", source)
         self.assertIn("1080p", source)
         self.assertIn("60 fps", source)
+
+    def test_vimage_rotation_direction_matches_coreimage(self):
+        # The vImage fast path and the CoreImage fallback must rotate in the
+        # same direction. A mismatch here was the cause of upside-down output.
+        source = ROTATOR.read_text(encoding="utf-8")
+        # .right -> 270deg clockwise (i.e. 90deg counterclockwise), matching
+        # flip(.right) -> oriented(.left); .left -> 90deg clockwise.
+        self.assertRegex(
+            source,
+            r"case \.right, \.rightMirrored:\s*\n\s*rotation = 3",
+        )
+        self.assertRegex(
+            source,
+            r"case \.left, \.leftMirrored:\s*\n\s*rotation = 1",
+        )
 
     @unittest.skipUnless(shutil.which("swift"), "Swift execution requires the macOS CI toolchain")
     def test_real_swift_pacer_handles_60_120_duplicates_and_resets(self):

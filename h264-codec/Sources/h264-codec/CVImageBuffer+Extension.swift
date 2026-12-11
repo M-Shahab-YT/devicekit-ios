@@ -69,9 +69,9 @@ extension CVImageBuffer {
         let rotation: UInt8
         switch orientation {
         case .right, .rightMirrored:
-            rotation = 1
-        case .left, .leftMirrored:
             rotation = 3
+        case .left, .leftMirrored:
+            rotation = 1
         case .down, .downMirrored:
             rotation = 2
         default:
