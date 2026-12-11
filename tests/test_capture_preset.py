@@ -52,6 +52,8 @@ class CapturePresetTests(unittest.TestCase):
         self.assertIn("deviceOrientation()", source)
         # The old cast bridged to [[SCStreamFrameInfo: Any]] and yielded nil.
         self.assertNotIn("as? [[SCStreamFrameInfo: Any]]", source)
+        # A .up metadata value must not override the physical device orientation.
+        self.assertIn("reported != .up", source)
 
     def test_capture_clock_not_callback_arrival_controls_pacing(self):
         source = CONTROLLER.read_text(encoding="utf-8")

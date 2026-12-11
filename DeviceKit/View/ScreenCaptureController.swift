@@ -432,12 +432,25 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         // videoOrientation attachment. Preserve the last known value if a frame
         // omits it; fall back to the physical device orientation, never the
         // recorder app's UI orientation while a different app is foreground.
+        //
+        // .videoOrientation can report .up (the buffer's canonical portrait
+        // orientation) even when the display is landscape, which would leave the
+        // output portrait. So only trust a non-.up value; otherwise use the
+        // physical device orientation.
         let reported = Self.rawOrientation(attachments).flatMap { CGImagePropertyOrientation(rawValue: $0) }
+        let device = Self.deviceOrientation()
         if reported == nil && !didLogOrientation {
             didLogOrientation = true
-            diag("no videoOrientation metadata; attachments=\(Self.attachmentDescription(attachments))")
+            diag("no videoOrientation metadata; device=\(device?.rawValue ?? 0); attachments=\(Self.attachmentDescription(attachments))")
         }
-        let orientation = reported ?? Self.deviceOrientation() ?? lastOrientation ?? .up
+        let orientation: CGImagePropertyOrientation
+        if let reported, reported != .up {
+            orientation = reported
+        } else if let device {
+            orientation = device
+        } else {
+            orientation = lastOrientation ?? .up
+        }
         let changedOrientation = orientation != lastOrientation
         lastOrientation = orientation
         submittedFrames += 1
