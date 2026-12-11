@@ -31,6 +31,13 @@ class CapturePresetTests(unittest.TestCase):
         self.assertIn("Float(1080.0 / nativeShort)", source)
         self.assertNotIn("scaleFactor: 1.0", source)
 
+    def test_quality_does_not_override_bitrate(self):
+        # Quality = 1.0 made VideoToolbox ignore AverageBitRate/DataRateLimits
+        # and emit ~395 Mbps. A balanced quality keeps the bitrate bounded.
+        source = CONTROLLER.read_text(encoding="utf-8")
+        self.assertIn("qualityFactor: 0.5", source)
+        self.assertNotIn("qualityFactor: 1.0", source)
+
     def test_flip_processing_removed(self):
         source = CONTROLLER.read_text(encoding="utf-8")
         self.assertNotIn("flip180", source)

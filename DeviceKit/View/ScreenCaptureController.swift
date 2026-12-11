@@ -111,7 +111,7 @@ final class ScreenCaptureController: NSObject, ObservableObject {
                 port: 12005,
                 rect: CGRect.zero,
                 scaleFactor: Self.scaleFactor,
-                qualityFactor: 1.0,
+                qualityFactor: 0.5,
                 expectedFrameRate: self.fps,
                 averageBitRate: Self.bitRate,
                 isRealTime: true,

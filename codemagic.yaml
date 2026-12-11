@@ -46,13 +46,13 @@ workflows:
           app = Path("build/Build/Products/Release-iphoneos/devicekit-ios.app")
           info = plistlib.loads((app / "Info.plist").read_bytes())
           assert (app / info["CFBundleExecutable"]).is_file(), "Missing app executable"
-          assert info["CFBundleShortVersionString"] == "2.11", info
-          assert str(info["CFBundleVersion"]) == "31", info
+          assert info["CFBundleShortVersionString"] == "2.12", info
+          assert str(info["CFBundleVersion"]) == "32", info
           out = Path("build/export")
           payload = out / "Payload"
           payload.mkdir(parents=True, exist_ok=True)
           shutil.copytree(app, payload / app.name)
-          ipa = out / "devicekit-av31-1080p60-unsigned.ipa"
+          ipa = out / "devicekit-av32-1080p60-unsigned.ipa"
           with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as archive:
               for file in sorted(payload.rglob("*")):
                   if file.is_file():
