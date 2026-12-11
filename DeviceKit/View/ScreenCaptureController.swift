@@ -331,6 +331,7 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     private var lastOrientation: CGImagePropertyOrientation?
 
     private var didLogFirstFrame = false
+    private var didLogOrientation = false
 
     init(streamer: ScreenStreamer, context: CIContext) {
         self.streamer = streamer
@@ -347,6 +348,46 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         stateLock.lock()
         defer { stateLock.unlock() }
         return (receivedFrames, submittedFrames)
+    }
+
+    // MARK: - Frame attachment reading
+    //
+    // CMSampleBufferGetSampleAttachmentsArray returns CFDictionaries whose keys
+    // are CFStrings (the SCStreamFrameInfo raw values). A bridging cast to
+    // [[SCStreamFrameInfo: Any]] yields nil, so read through [String: Any].
+
+    private static func firstAttachment(_ raw: CFArray?) -> [String: Any]? {
+        (raw as? [[String: Any]])?.first
+    }
+
+    private static func rawStatus(_ raw: CFArray?) -> Int? {
+        guard let dict = firstAttachment(raw), let value = dict[SCStreamFrameInfo.status.rawValue] else { return nil }
+        return (value as? NSNumber)?.intValue ?? (value as? Int)
+    }
+
+    private static func rawOrientation(_ raw: CFArray?) -> UInt32? {
+        guard let dict = firstAttachment(raw), let value = dict[SCStreamFrameInfo.videoOrientation.rawValue] else { return nil }
+        if let n = value as? NSNumber { return n.uint32Value }
+        if let n = value as? UInt32 { return n }
+        if let n = value as? Int { return UInt32(n) }
+        if let n = value as? UInt64 { return UInt32(n) }
+        return nil
+    }
+
+    private static func deviceOrientation() -> CGImagePropertyOrientation? {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft: return .left
+        case .landscapeRight: return .right
+        case .portrait: return .up
+        case .portraitUpsideDown: return .down
+        case .faceUp, .faceDown, .unknown: return nil
+        @unknown default: return nil
+        }
+    }
+
+    private static func attachmentDescription(_ raw: CFArray?) -> String {
+        guard let dict = firstAttachment(raw) else { return String(describing: raw) }
+        return dict.keys.sorted().joined(separator: ",")
     }
 
     nonisolated func stream(
@@ -369,13 +410,11 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     private func encodeScreen(_ sampleBuffer: CMSampleBuffer) {
         let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer, createIfNecessary: false
-        ) as? [[SCStreamFrameInfo: Any]]
+        )
         // Skip frames the system marks idle/incomplete (occluded, resize).
-        if
-            let rawStatus = attachments?.first?[.status] as? Int,
-            let frameStatus = SCFrameStatus(rawValue: rawStatus),
-            frameStatus != .complete
-        {
+        if let rawStatus = Self.rawStatus(attachments),
+           let frameStatus = SCFrameStatus(rawValue: rawStatus),
+           frameStatus != .complete {
             return
         }
 
@@ -389,18 +428,22 @@ final class ScreenCaptureFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
             return
         }
 
-        // iOS 27 supplies EXIF/CGImagePropertyOrientation on each frame.
-        // Preserve the last known value if one frame omits it; don't guess from
-        // the recorder app's UI orientation while a different app is foreground.
-        let rawOrientation = (attachments?.first?[.videoOrientation] as? NSNumber)?.uint32Value
-        let reported = rawOrientation.flatMap { CGImagePropertyOrientation(rawValue: $0) }
-        let orientation = reported ?? lastOrientation ?? .up
+        // iOS 27 supplies EXIF/CGImagePropertyOrientation on each frame via the
+        // videoOrientation attachment. Preserve the last known value if a frame
+        // omits it; fall back to the physical device orientation, never the
+        // recorder app's UI orientation while a different app is foreground.
+        let reported = Self.rawOrientation(attachments).flatMap { CGImagePropertyOrientation(rawValue: $0) }
+        if reported == nil && !didLogOrientation {
+            didLogOrientation = true
+            diag("no videoOrientation metadata; attachments=\(Self.attachmentDescription(attachments))")
+        }
+        let orientation = reported ?? Self.deviceOrientation() ?? lastOrientation ?? .up
         let changedOrientation = orientation != lastOrientation
         lastOrientation = orientation
         submittedFrames += 1
         stateLock.unlock()
         if changedOrientation {
-            diag("capture orientation=\(orientation.rawValue) metadata=\(rawOrientation != nil)")
+            diag("capture orientation=\(orientation.rawValue) metadata=\(reported != nil)")
         }
         if !didLogFirstFrame, let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             didLogFirstFrame = true

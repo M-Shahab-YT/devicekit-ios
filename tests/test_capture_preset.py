@@ -37,6 +37,14 @@ class CapturePresetTests(unittest.TestCase):
         self.assertIn("orientation: orientation", source)
         self.assertIn("useReportedOrientation: true", source)
 
+    def test_orientation_read_robustly_and_device_fallback(self):
+        source = CONTROLLER.read_text(encoding="utf-8")
+        self.assertIn("SCStreamFrameInfo.videoOrientation.rawValue", source)
+        self.assertIn("rawOrientation", source)
+        self.assertIn("deviceOrientation()", source)
+        # The old cast bridged to [[SCStreamFrameInfo: Any]] and yielded nil.
+        self.assertNotIn("as? [[SCStreamFrameInfo: Any]]", source)
+
     def test_capture_clock_not_callback_arrival_controls_pacing(self):
         source = CONTROLLER.read_text(encoding="utf-8")
         self.assertIn("CMSampleBufferGetPresentationTimeStamp(sampleBuffer)", source)
